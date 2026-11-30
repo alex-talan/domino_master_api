@@ -1,4 +1,4 @@
-# Domino Master API
+# DOMINO project - Domino Master API
 
 An in-memory Master API that coordinates a four-player partnership Domino game. Team0 consists of `p0` and `p2`; Team1 consists of `p1` and `p3`. The Master API deals the complete double-six set, sends turn state to players, validates plays, disqualifies cheating or unavailable players, detects blocked games, and notifies players when the game ends.
 
