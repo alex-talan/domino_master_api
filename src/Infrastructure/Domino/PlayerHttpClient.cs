@@ -2,39 +2,45 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Application.Domino;
-using Infrastructure.Options;
-using Microsoft.Extensions.Options;
 
 namespace Infrastructure.Domino;
 
-public sealed class PlayerHttpClient(HttpClient httpClient, IOptions<DominoOptions> options) : IPlayerClient
+/// <summary>HTTP client for the four seats of one game; endpoints are in seat order (p0..p3).</summary>
+public sealed class PlayerHttpClient(HttpClient httpClient, IReadOnlyList<string> playerEndpoints) : IPlayerClient
 {
-    private readonly string[] playerEndpoints = options.Value.PlayerEndpoints;
+    // Strict reading: no numbers from strings, property names exactly as in the contract.
+    private static readonly JsonSerializerOptions ResponseSerializerOptions = new();
 
     public async Task<PlayerPlayResponse> RequestPlayAsync(int playerIndex, PlayerPlayRequest request, CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await PostAsync(playerIndex, "play", new PlayerPlayPayload(request), cancellationToken);
+        string body = await response.Content.ReadAsStringAsync(cancellationToken);
+        PlayerPlayResponsePayload? payload;
         try
         {
-            PlayerPlayResponsePayload? payload = await response.Content.ReadFromJsonAsync<PlayerPlayResponsePayload>(cancellationToken);
-            return payload is null
-                ? throw new HttpRequestException("The player returned an empty play response.")
-                : new PlayerPlayResponse(payload.Tile, payload.Position);
+            payload = JsonSerializer.Deserialize<PlayerPlayResponsePayload>(body, ResponseSerializerOptions);
         }
         catch (JsonException exception)
         {
-            throw new HttpRequestException("The player returned an invalid play response.", exception);
+            throw new InvalidPlayerResponseException(
+                $"The player returned an invalid play response: {exception.Message}", exception);
         }
+
+        return payload is null
+            ? throw new InvalidPlayerResponseException("The player returned an empty play response.")
+            : new PlayerPlayResponse(payload.Tile, payload.Position);
     }
 
     public async Task SendGameEndAsync(int playerIndex, GameEndNotification notification, CancellationToken cancellationToken)
     {
-        using HttpResponseMessage _ = await PostAsync(playerIndex, "end", new GameEndPayload(notification.Win, notification.YourTiles, notification.GameId, notification.Turn), cancellationToken);
+        using HttpResponseMessage _ = await PostAsync(playerIndex, "end", new GameEndPayload(
+            notification.Win, notification.YourTiles, notification.GameId, notification.Turn,
+            notification.Player, notification.Reason, notification.WinningTeam), cancellationToken);
     }
 
     private async Task<HttpResponseMessage> PostAsync(int playerIndex, string path, object payload, CancellationToken cancellationToken)
     {
-        if (playerIndex < 0 || playerIndex >= playerEndpoints.Length)
+        if (playerIndex < 0 || playerIndex >= playerEndpoints.Count)
         {
             throw new InvalidOperationException($"No endpoint is configured for player {playerIndex}.");
         }
@@ -76,9 +82,26 @@ public sealed class PlayerHttpClient(HttpClient httpClient, IOptions<DominoOptio
         [property: JsonPropertyName("win")] bool Win,
         [property: JsonPropertyName("your_tiles")] IReadOnlyList<int> YourTiles,
         [property: JsonPropertyName("game_id")] Guid GameId,
-        [property: JsonPropertyName("turn")] int Turn);
+        [property: JsonPropertyName("turn")] int Turn,
+        [property: JsonPropertyName("player")] string Player,
+        [property: JsonPropertyName("reason")] string Reason,
+        [property: JsonPropertyName("winning_team")] string? WinningTeam);
 
-    private sealed record PlayerPlayResponsePayload(
-        [property: JsonPropertyName("tile")] int Tile,
-        [property: JsonPropertyName("position")] string? Position);
+    private sealed class PlayerPlayResponsePayload
+    {
+        [JsonRequired]
+        [JsonPropertyName("tile")]
+        public int Tile { get; init; }
+
+        [JsonPropertyName("position")]
+        public string? Position { get; init; }
+    }
+}
+
+public sealed class PlayerHttpClientFactory(IHttpClientFactory httpClientFactory) : IPlayerClientFactory
+{
+    public const string HttpClientName = "domino-players";
+
+    public IPlayerClient Create(IReadOnlyList<string> playerEndpoints) =>
+        new PlayerHttpClient(httpClientFactory.CreateClient(HttpClientName), playerEndpoints.ToArray());
 }

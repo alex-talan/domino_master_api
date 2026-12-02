@@ -1,4 +1,5 @@
 using Application.Common.Exceptions;
+using Application.Domino;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
 
@@ -13,6 +14,7 @@ public sealed class GlobalExceptionHandler(
         int statusCode = exception switch
         {
             NotFoundException => StatusCodes.Status404NotFound,
+            BatchTimeoutException => StatusCodes.Status504GatewayTimeout,
             ArgumentException or ArgumentOutOfRangeException => StatusCodes.Status400BadRequest,
             InvalidOperationException => StatusCodes.Status409Conflict,
             _ => StatusCodes.Status500InternalServerError
@@ -28,7 +30,7 @@ public sealed class GlobalExceptionHandler(
             ProblemDetails = new ProblemDetails
             {
                 Status = statusCode,
-                Title = statusCode >= 500 ? "An unexpected error occurred." : exception.Message,
+                Title = statusCode >= 500 && exception is not BatchTimeoutException ? "An unexpected error occurred." : exception.Message,
                 Detail = httpContext.RequestServices.GetRequiredService<IHostEnvironment>().IsDevelopment()
                     ? exception.ToString()
                     : null

@@ -100,6 +100,14 @@ This is the description of each field:
 - `tail` contains the available number at the **tail** (back) of the table.
 - `to_play` is the name of the player that must play in that turn (ex. `p1`. This example indicates that the current player has already played the tiles in the list `"p1"`).
 - `your_tiles` is the set of tiles available to play
+- `game_id` is a UUID assigned by the master application when the game starts. It
+  identifies the game in logs; players use it only as diagnostic metadata.
+- `turn` is a positive integer, starting at 1 for each game and incremented before
+  every requested play (including passes, rejected moves and timeouts). Skipped
+  disqualified players do not consume a turn.
+
+The examples in this section omit `game_id` and `turn` for readability; the master
+application always sends them. See **Step 5** for the complete contract.
 
 **EXAMPLE**:
 Imagine the following table: `[6, 21, 19]`. The tiles are `(0,6)`, `(3,6)`, `(3,4)`. If we reorder the tiles to represent a compatible domino sequence, we obtain this:
@@ -238,6 +246,14 @@ And the game continues: it is now second player's turn. And so on...
 ### Particular case: player timeout
 If a player API times out, that player is automatically disqualified.
 
+### Particular case: the opening fails
+If `p0` is disqualified before the table holds a tile (timeout, transport or HTTP
+error, invalid response, or any tile other than `[6|6]`), nobody else can open the
+game, because tile 27 is out of play. In that case `p0`'s team **forfeits**: the game
+is over immediately, the other team (Team1: `p1` and `p3`) wins, and `p1`, `p2` and
+`p3` are not asked to play. The final notifications follow the usual rules
+(`p2` receives `win: false`; `p1` and `p3` receive `win: true`).
+
 ## Step 4: The end of the game
 
 The game will end if one of the following events occurs:
@@ -251,6 +267,11 @@ the last tile (the blocker) and the player to their right (the next seat).
 Turn order is `p0`, `p1`, `p2`, `p3`, then `p0`, so a blocker at `p3` is compared
 with `p0`. The lower total wins for their team. If the totals are equal, the
 blocker's team wins. Ignore the other two hands; do not sum team totals.
+
+The compared player is always the **fixed next seat** (`p0`→`p1`→`p2`→`p3`→`p0`),
+even when that seat is disqualified. This differs from the *next active player*
+(the next seat that is still asked to play), which players may use for their own
+strategy. When the fixed next seat is disqualified, the blocker wins.
 
 Example:
 
@@ -280,3 +301,146 @@ POST /end
 ### A player finishes
 The first player to play their last tile wins for their team. Both eligible
 teammates receive `win: true`; members of the opposing team receive `win: false`.
+
+## Step 5: Player HTTP contract
+
+This section is the authoritative list of fields exchanged with player APIs.
+
+### `POST /play` request
+
+| Field | Type | Meaning |
+|---|---|---|
+| `game_id` | UUID string | Game identifier (diagnostic). |
+| `turn` | integer ≥ 1 | Turn number within the game (diagnostic). |
+| `table` | int[] | Played tile identifiers in spatial order, head first. |
+| `head`, `tail` | int 0–6 or null | Exposed ends; both null on an empty table. |
+| `p0`–`p3` | int[] or null | Chronological move history per player; -1 is a pass; null means disqualified. |
+| `to_play` | `p0`–`p3` | Player being asked to play. |
+| `your_tiles` | int[] | That player's authoritative remaining hand (1–7 tiles). |
+
+### `POST /play` response
+
+`{"tile": <int -1..27>, "position": "head" | "tail" | ""}`. `tile` is required and
+must be a JSON integer (a string such as `"3"` is rejected). `position` must be
+exactly `head` or `tail` (lowercase) for a tile on a non-empty table; it is ignored
+for the opening and for a pass (`-1`). Any other response (missing `tile`, malformed
+JSON, numeric or differently cased `position`) is an invalid move and disqualifies
+the player with a reason that names the problem. Unknown response fields are ignored.
+
+### `POST /end` request
+
+| Field | Type | Meaning |
+|---|---|---|
+| `win` | bool | True when the recipient's team won. |
+| `your_tiles` | int[] | The recipient's remaining hand at game end (0–7 tiles). |
+| `game_id` | UUID string | Game identifier (diagnostic). |
+| `turn` | integer ≥ 1 | Last requested turn number of the game. |
+| `player` | `p0`–`p3` | The recipient's seat in this game. |
+| `reason` | string | How the game ended: `domino` (a player emptied their hand), `blocked`, `forfeit` (`p0` failed the opening) or `no_contest` (no eligible winner). |
+| `winning_team` | `Team0`, `Team1` or null | The winning team; null for `no_contest`. |
+
+Players answer `/end` with HTTP 200; the response body is ignored.
+
+### Forward compatibility
+
+The master application never sends a field that is not listed in this section.
+Every new field is first documented here and, as an optional field, in every player
+specification (`domino-players.md`, `domino-genai-player.md`, and any other player
+API) before the master application starts sending it. Players may therefore reject
+unknown fields.
+
+## Step 6: Batches, statistics and records
+
+### `POST /start`
+
+`POST /start` runs a batch of games **synchronously**: the HTTP response is sent
+after every game, final notification and output file is complete.
+
+| Input | Where | Meaning |
+|---|---|---|
+| `games` | query, integer ≥ 1, default 1 | Number of deals. |
+| `seed` | query, integer ≥ 0, optional | Makes deals reproducible. Game *i* of the batch is dealt from a per-game seed derived deterministically from (`seed`, *i*). Without a seed, deals are random. |
+| `mirrored` | query, boolean, default false | Plays every deal twice: first with the endpoints in configured order `[e0, e1, e2, e3]`, then with the teams' endpoints swapped `[e1, e0, e3, e2]`. Both games use the same four hands per seat (`p0` always holds `[6|6]` and opens). A mirrored batch therefore plays `2 × games` games. |
+| `player_endpoints` | optional JSON body `{"player_endpoints": [4 URLs]}` | Overrides the configured endpoints for this batch only. Each URL must be an absolute `http`/`https` URL whose host is listed in `Domino:AllowedPlayerHosts` (default `localhost`, `127.0.0.1`). Without a body, the configured endpoints are used. |
+
+Responses:
+
+- `202 Accepted` with a JSON summary when the batch completes:
+  `{"games_played": int, "mirrored": bool, "seed": int|null, "wins": [int, int], "no_contest": int, "game_ids": [uuid, ...]}`.
+  `wins` is per team (`Team0`, `Team1`) or, in mirrored mode, per endpoint pair
+  (pair A = configured endpoints 0 and 2, pair B = endpoints 1 and 3).
+- `400` for invalid `games`, `seed` or endpoints.
+- `409` when another batch is already running.
+- `504` when the batch exceeds `Domino:BatchTimeoutSeconds` (default 3600). The
+  batch is cancelled and no statistics are written.
+
+The batch is **not** cancelled when the HTTP client disconnects: it runs to
+completion (or to the batch timeout). Callers must therefore use a client timeout
+of at least `Domino:BatchTimeoutSeconds` plus a margin, for example
+`curl --max-time 3700` or `Invoke-WebRequest -TimeoutSec 3700`.
+
+### Statistics (`output.log`)
+
+After a completed batch, `output.log` is overwritten with one line per team (or
+endpoint pair in mirrored mode) and one line with the games without a winner:
+
+```text
+Team0 (Player1 and Player3) wins 70 games
+Team1 (Player2 and Player4) wins 29 games
+No contest: 1 games
+```
+
+In mirrored mode the first two lines read `Pair A (endpoints 0 and 2) wins N games`
+and `Pair B (endpoints 1 and 3) wins N games`. Forfeited games count for the
+winning team; `no_contest` games are counted only in the last line.
+
+### Game log (`Domino:GameLogPath`, default `games.log`)
+
+Every requested turn and every final result is written as a readable line (the
+same messages as the console log). The file is truncated when a batch starts and
+appended for every game of the batch. It is never the statistics file.
+
+### Game records (`Domino:GameRecordPath`, optional)
+
+When configured, the master application writes one JSON object per game (JSON
+Lines) to that file. The file is truncated when a batch starts. Schema
+`domino_game_record_v1`:
+
+```json
+{
+  "schema": "domino_game_record_v1",
+  "game_id": "uuid",
+  "batch_seed": 123,
+  "game_index": 0,
+  "mirrored": false,
+  "endpoints": ["url p0", "url p1", "url p2", "url p3"],
+  "hands": [[7 ints], [7 ints], [7 ints], [7 ints]],
+  "turns": [
+    {"turn": 1, "player": "p0", "tile": 27, "position": "head", "accepted": true, "reason": null,
+     "head_before": null, "tail_before": null, "head_after": 6, "tail_after": 6}
+  ],
+  "outcome": {
+    "reason": "domino | blocked | forfeit | no_contest",
+    "winning_team": 0,
+    "winners": ["p0", "p2"],
+    "blocker": "p1",
+    "blocker_pips": 10,
+    "next_player_pips": 12,
+    "disqualified": ["p3"],
+    "final_hands": [[ints], [ints], [ints], [ints]]
+  }
+}
+```
+
+- `batch_seed` is null for an unseeded batch; `game_index` is the deal index within
+  the batch (both games of a mirrored pair share it).
+- `mirrored` is true only for the second, team-swapped game of a mirrored pair.
+- `endpoints` and `hands` are in seat order; `hands` are the hands after `[6|6]`
+  has been moved to `p0`.
+- `turns` contains every requested turn, including rejected moves. `tile` is null
+  when the player gave no valid response (timeout, transport error, or a response
+  that could not be parsed). The `*_before`/`*_after` values are the table ends
+  before and after the turn (unchanged for passes and rejected moves).
+- `blocker`, `blocker_pips` and `next_player_pips` are set only for `blocked`
+  games. `winning_team` is null and `winners` is empty for `no_contest`.
+

@@ -2,16 +2,27 @@ using Microsoft.Extensions.Logging;
 
 namespace Infrastructure.Domino;
 
-public sealed class GameFileLoggerProvider(string outputPath = "output.log") : ILoggerProvider
+/// <summary>Copies game events (turns and results) to the game log file; never the statistics file.</summary>
+public sealed class GameFileLoggerProvider(string outputPath = "games.log") : ILoggerProvider
 {
     private readonly object synchronization = new();
     private bool gameStarted;
 
-    public void BeginGame()
+    /// <summary>Truncates the game log at the start of a batch.</summary>
+    public void BeginBatch()
     {
         lock (synchronization)
         {
             File.WriteAllText(outputPath, string.Empty);
+            gameStarted = true;
+        }
+    }
+
+    /// <summary>Starts writing game events; earlier games of the batch are kept.</summary>
+    public void BeginGame()
+    {
+        lock (synchronization)
+        {
             gameStarted = true;
         }
     }

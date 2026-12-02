@@ -12,6 +12,7 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
     private readonly List<int>[] playedTiles = [[], [], [], []];
     private readonly List<int> table = [];
     private readonly bool[] disqualified = new bool[PlayerCount];
+    private IReadOnlyList<IReadOnlyList<int>> initialHands = [];
     private Guid gameId;
     private int turn;
     private int lastPlayerToPlay;
@@ -19,8 +20,9 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
     private int? tail;
     private bool started;
     private bool ended;
+    private GameOutcome? outcome;
 
-    public async Task StartAsync(CancellationToken cancellationToken)
+    public async Task<GameOutcome> StartAsync(CancellationToken cancellationToken)
     {
         lock (synchronization)
         {
@@ -42,6 +44,7 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
 
         int doubleSixPlayer = Array.FindIndex(hands, hand => hand.Contains(DoubleSixTile));
         (hands[0], hands[doubleSixPlayer]) = (hands[doubleSixPlayer], hands[0]);
+        initialHands = hands.Select(hand => (IReadOnlyList<int>)hand.ToArray()).ToArray();
 
         int consecutivePasses = 0;
         int currentPlayer = 0;
@@ -49,8 +52,14 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
         {
             if (disqualified.All(value => value))
             {
-                ended = true;
-                await NotifyResultsAsync(new HashSet<int>(), cancellationToken);
+                await EndGameAsync(GameEndReason.NoContest, null, cancellationToken);
+                break;
+            }
+
+            if (table.Count == 0 && disqualified[0])
+            {
+                // Only p0 holds [6|6]; without the opening nobody can play, so p0's team forfeits.
+                await EndGameAsync(GameEndReason.Forfeit, 1, cancellationToken);
                 break;
             }
 
@@ -69,7 +78,7 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
             }
             catch (Exception exception) when (IsPlayerFailure(exception, cancellationToken))
             {
-                RecordTurn(state, null, false, "player_failure");
+                RecordTurn(state, null, false, exception is InvalidPlayerResponseException ? exception.Message : "player_failure");
                 Disqualify(currentPlayer);
                 currentPlayer = NextPlayer(currentPlayer);
                 continue;
@@ -111,12 +120,14 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
             consecutivePasses = 0;
             if (hands[currentPlayer].Count == 0)
             {
-                await EndNormalGameAsync(currentPlayer, cancellationToken);
+                await EndGameAsync(GameEndReason.Domino, currentPlayer % 2, cancellationToken);
                 break;
             }
 
             currentPlayer = NextPlayer(currentPlayer);
         }
+
+        return outcome!;
     }
 
     private GameState BuildState(int currentPlayer) => new(
@@ -134,7 +145,8 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
 
     private void RecordTurn(GameState state, PlayerPlayResponse? response, bool accepted, string? reason) =>
         eventSink.RecordTurn(new TurnDecision(
-            state.GameId, state.Turn, state.ToPlay, response?.Tile, response?.Position ?? string.Empty, accepted, reason, state.Table, state.YourTiles));
+            state.GameId, state.Turn, state.ToPlay, response?.Tile, response?.Position ?? string.Empty, accepted, reason, state.Table, state.YourTiles,
+            state.Head, state.Tail, head, tail));
 
     private IReadOnlyList<int>? GetPlayerTiles(int playerIndex) => disqualified[playerIndex] ? null : playedTiles[playerIndex].ToArray();
 
@@ -160,9 +172,9 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
             head = tile.First;
             tail = tile.Second;
         }
-        else if (!Enum.TryParse(response.Position, ignoreCase: true, out DominoPosition position))
+        else if (ParsePosition(response.Position) is not { } position)
         {
-            invalidReason = "A play on a non-empty table must specify head or tail.";
+            invalidReason = "A play on a non-empty table must specify position \"head\" or \"tail\".";
             return false;
         }
         else if (position == DominoPosition.Head && !tile.Contains(head!.Value))
@@ -193,38 +205,72 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
         return true;
     }
 
-    private bool HasPlayableTile(int playerIndex) => table.Count == 0 || hands[playerIndex].Any(tileIndex => DominoTile.All[tileIndex].Contains(head!.Value) || DominoTile.All[tileIndex].Contains(tail!.Value));
-
-    private async Task EndNormalGameAsync(int winnerIndex, CancellationToken cancellationToken)
+    // Exact, lowercase protocol values only (domino-master.md, Step 5).
+    private static DominoPosition? ParsePosition(string? position) => position switch
     {
-        ended = true;
-        await NotifyResultsAsync(GetTeamWinners(winnerIndex), cancellationToken);
-    }
+        "head" => DominoPosition.Head,
+        "tail" => DominoPosition.Tail,
+        _ => null
+    };
+
+    private bool HasPlayableTile(int playerIndex) => table.Count == 0 || hands[playerIndex].Any(tileIndex => DominoTile.All[tileIndex].Contains(head!.Value) || DominoTile.All[tileIndex].Contains(tail!.Value));
 
     private async Task EndBlockedGameAsync(CancellationToken cancellationToken)
     {
-        ended = true;
+        // The comparison uses the fixed next seat, even when it is disqualified.
         int nextPlayer = NextPlayer(lastPlayerToPlay);
+        int blockerScore = Pips(lastPlayerToPlay);
+        int nextPlayerScore = Pips(nextPlayer);
         if (disqualified[lastPlayerToPlay] && disqualified[nextPlayer])
         {
-            await NotifyResultsAsync(new HashSet<int>(), cancellationToken);
+            await EndGameAsync(GameEndReason.NoContest, null, cancellationToken, lastPlayerToPlay, blockerScore, nextPlayerScore);
             return;
         }
 
-        int blockerScore = hands[lastPlayerToPlay].Sum(tileIndex => DominoTile.All[tileIndex].Points);
-        int nextPlayerScore = hands[nextPlayer].Sum(tileIndex => DominoTile.All[tileIndex].Points);
         int winner = disqualified[nextPlayer] || !disqualified[lastPlayerToPlay] && blockerScore <= nextPlayerScore
             ? lastPlayerToPlay
             : nextPlayer;
-        await NotifyResultsAsync(GetTeamWinners(winner), cancellationToken);
+        await EndGameAsync(GameEndReason.Blocked, winner % 2, cancellationToken, lastPlayerToPlay, blockerScore, nextPlayerScore);
     }
 
-    private HashSet<int> GetTeamWinners(int winnerIndex) => Enumerable.Range(0, PlayerCount)
-        .Where(index => index % 2 == winnerIndex % 2 && !disqualified[index])
-        .ToHashSet();
+    private int Pips(int playerIndex) => hands[playerIndex].Sum(tileIndex => DominoTile.All[tileIndex].Points);
+
+    private async Task EndGameAsync(
+        GameEndReason reason,
+        int? winningTeam,
+        CancellationToken cancellationToken,
+        int? blocker = null,
+        int? blockerPips = null,
+        int? nextPlayerPips = null)
+    {
+        ended = true;
+        HashSet<int> winners = winningTeam is { } team
+            ? Enumerable.Range(0, PlayerCount).Where(index => index % 2 == team && !disqualified[index]).ToHashSet()
+            : [];
+        if (winners.Count == 0)
+        {
+            reason = GameEndReason.NoContest;
+            winningTeam = null;
+        }
+
+        outcome = new GameOutcome(
+            gameId,
+            reason,
+            winningTeam,
+            winners.Order().ToArray(),
+            blocker,
+            blockerPips,
+            nextPlayerPips,
+            Enumerable.Range(0, PlayerCount).Where(index => disqualified[index]).ToArray(),
+            initialHands,
+            hands.Select(hand => (IReadOnlyList<int>)hand.ToArray()).ToArray());
+        await NotifyResultsAsync(winners, cancellationToken);
+    }
 
     private async Task NotifyResultsAsync(IReadOnlySet<int> winners, CancellationToken cancellationToken)
     {
+        string reason = outcome!.Reason.ToWireName();
+        string? winningTeam = outcome.WinningTeam is { } team ? $"Team{team}" : null;
         for (int playerIndex = 0; playerIndex < PlayerCount; playerIndex++)
         {
             eventSink.RecordResult(new PlayerGameResult(gameId, turn, $"p{playerIndex}", winners.Contains(playerIndex), disqualified[playerIndex], hands[playerIndex].ToArray()));
@@ -235,7 +281,10 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
 
             try
             {
-                await playerClient.SendGameEndAsync(playerIndex, new GameEndNotification(winners.Contains(playerIndex), hands[playerIndex].ToArray(), gameId, turn), cancellationToken);
+                await playerClient.SendGameEndAsync(
+                    playerIndex,
+                    new GameEndNotification(winners.Contains(playerIndex), hands[playerIndex].ToArray(), gameId, turn, $"p{playerIndex}", reason, winningTeam),
+                    cancellationToken);
             }
             catch (Exception exception) when (IsPlayerFailure(exception, cancellationToken))
             {
@@ -247,7 +296,7 @@ public sealed class DominoGameService(IPlayerClient playerClient, IDominoRandomi
     private void Disqualify(int playerIndex) => disqualified[playerIndex] = true;
 
     private static bool IsPlayerFailure(Exception exception, CancellationToken cancellationToken) =>
-        exception is HttpRequestException || exception is TimeoutException ||
+        exception is HttpRequestException || exception is TimeoutException || exception is InvalidPlayerResponseException ||
         exception is TaskCanceledException && !cancellationToken.IsCancellationRequested;
 
     private static int NextPlayer(int playerIndex) => (playerIndex + 1) % PlayerCount;

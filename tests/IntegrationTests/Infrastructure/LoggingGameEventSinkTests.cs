@@ -19,11 +19,19 @@ public sealed class LoggingGameEventSinkTests
             await File.WriteAllTextAsync(outputPath, "previous game output");
             GameStatisticsWriter sut = new(outputPath);
 
-            await sut.WriteAsync([70, 30], CancellationToken.None);
+            await sut.WriteAsync(new BatchStatistics([70, 29], 1, Mirrored: false), CancellationToken.None);
 
             (await File.ReadAllLinesAsync(outputPath)).Should().Equal(
                 "Team0 (Player1 and Player3) wins 70 games",
-                "Team1 (Player2 and Player4) wins 30 games");
+                "Team1 (Player2 and Player4) wins 29 games",
+                "No contest: 1 games");
+
+            await sut.WriteAsync(new BatchStatistics([6, 4], 0, Mirrored: true), CancellationToken.None);
+
+            (await File.ReadAllLinesAsync(outputPath)).Should().Equal(
+                "Pair A (endpoints 0 and 2) wins 6 games",
+                "Pair B (endpoints 1 and 3) wins 4 games",
+                "No contest: 0 games");
         }
         finally
         {
@@ -78,13 +86,13 @@ public sealed class LoggingGameEventSinkTests
     }
 
     [Fact]
-    public void BeginGame_ShouldOverwriteFileAndWriteOnlyGameMessages()
+    public void BeginBatch_ShouldOverwriteFile_AndGamesShouldAppendOnlyGameMessages()
     {
         DirectoryInfo directory = Directory.CreateTempSubdirectory("domino-logs-");
-        string outputPath = Path.Combine(directory.FullName, "output.log");
+        string outputPath = Path.Combine(directory.FullName, "games.log");
         try
         {
-            File.WriteAllText(outputPath, "previous game output");
+            File.WriteAllText(outputPath, "previous batch output");
             CapturingLogger consoleLogger = new();
             using GameFileLoggerProvider fileLoggerProvider = new(outputPath);
             using ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
@@ -94,8 +102,9 @@ public sealed class LoggingGameEventSinkTests
             });
             LoggingGameEventSink sut = new(loggerFactory.CreateLogger<LoggingGameEventSink>(), fileLoggerProvider);
 
-            sut.BeginGame();
+            sut.BeginBatch();
             File.ReadAllText(outputPath).Should().BeEmpty();
+            sut.BeginGame();
             sut.RecordTurn(new TurnDecision(GameId, 1, "p0", 25, "head", true, null, [], [25, 18]));
             sut.RecordTurn(new TurnDecision(GameId, 2, "p1", 3, "tail", false, "Incorrect tile.", [25], [3, 9]));
             sut.RecordResult(new PlayerGameResult(GameId, 2, "p0", true, false, []));
@@ -105,9 +114,12 @@ public sealed class LoggingGameEventSinkTests
             File.ReadAllLines(outputPath).Should().Equal(consoleLogger.Entries.Select(entry => entry.Message));
 
             sut.BeginGame();
-            File.ReadAllText(outputPath).Should().BeEmpty();
             sut.RecordResult(new PlayerGameResult(Guid.NewGuid(), 1, "p1", false, true, [0, 7]));
-            File.ReadAllLines(outputPath).Should().Equal(consoleLogger.Entries[^1].Message);
+            File.ReadAllLines(outputPath).Should().Equal(consoleLogger.Entries.Select(entry => entry.Message));
+            File.ReadAllLines(outputPath).Should().HaveCount(4);
+
+            sut.BeginBatch();
+            File.ReadAllText(outputPath).Should().BeEmpty();
         }
         finally
         {
